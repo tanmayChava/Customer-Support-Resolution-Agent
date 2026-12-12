@@ -153,7 +153,9 @@ async def execute_manual_refund(
     http_client: httpx.AsyncClient | None = None,
 ) -> RefundOperation:
     """Execute an idempotent refund against the mock payment service."""
-    order = await get_order_for_customer(db, order_id=order_id, customer_id=customer_id)
+    order = await get_order_for_customer(
+        db, order_id=order_id, customer_id=customer_id, for_update=True
+    )
 
     existing_stmt = select(RefundOperation).where(
         RefundOperation.idempotency_key == idempotency_key
@@ -163,6 +165,10 @@ async def execute_manual_refund(
         if existing.order_id != order_id:
             raise ConflictError(
                 "Idempotency key is already associated with a different order"
+            )
+        if amount_minor is not None and existing.amount_minor != amount_minor:
+            raise ConflictError(
+                "Idempotency key is already associated with a different refund amount"
             )
         return existing
 
