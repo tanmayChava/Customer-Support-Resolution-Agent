@@ -1,12 +1,22 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.routes import router as api_router
 from app.config import get_settings
 from app.db.session import engine, get_db
+from app.services.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ServiceError,
+    UpstreamServiceError,
+    ValidationError,
+)
 
 settings = get_settings()
 
@@ -23,6 +33,26 @@ app = FastAPI(
     debug=settings.DEBUG,
     lifespan=lifespan,
 )
+
+_EXCEPTION_STATUS_MAP: dict[type[ServiceError], int] = {
+    NotFoundError: status.HTTP_404_NOT_FOUND,
+    ForbiddenError: status.HTTP_403_FORBIDDEN,
+    ConflictError: status.HTTP_409_CONFLICT,
+    ValidationError: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    UpstreamServiceError: status.HTTP_502_BAD_GATEWAY,
+}
+
+
+@app.exception_handler(ServiceError)
+async def service_error_handler(_: Request, exc: ServiceError) -> JSONResponse:
+    """Map service-layer exceptions to HTTP status codes."""
+    status_code = _EXCEPTION_STATUS_MAP.get(
+        type(exc), status.HTTP_400_BAD_REQUEST
+    )
+    return JSONResponse(status_code=status_code, content={"detail": exc.message})
+
+
+app.include_router(api_router)
 
 
 @app.get("/health")
