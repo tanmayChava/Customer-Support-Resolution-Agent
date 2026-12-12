@@ -199,6 +199,8 @@ async def execute_manual_refund(
             raise NotFoundError(f"Ticket {ticket_id} not found")
         if ticket.customer_id != customer_id:
             raise ForbiddenError("You do not have access to this ticket")
+        if ticket.order_id is not None and ticket.order_id != order_id:
+            raise ConflictError("Ticket is associated with a different order")
 
     refund_op = RefundOperation(
         order_id=order_id,
@@ -217,6 +219,13 @@ async def execute_manual_refund(
         await db.rollback()
         existing_after_race = (await db.execute(existing_stmt)).scalar_one_or_none()
         if existing_after_race is not None and existing_after_race.order_id == order_id:
+            if (
+                amount_minor is not None
+                and existing_after_race.amount_minor != amount_minor
+            ):
+                raise ConflictError(
+                    "Idempotency key is already associated with a different refund amount"
+                )
             return existing_after_race
         raise ConflictError("Duplicate idempotency key") from exc
 
