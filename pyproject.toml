@@ -10,6 +10,10 @@ dependencies = [
     "asyncpg>=0.30.0",
     "alembic>=1.14.0",
     "pydantic-settings>=2.6.0",
+    "httpx>=0.28.0",
+    "langchain-core>=0.3.0",
+    "langchain-groq>=0.2.0",
+    "langgraph>=0.2.0",
 ]
 
 [project.optional-dependencies]
@@ -31,3 +35,6 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
+markers = [
+    "live_llm: smoke tests that call a real LLM API (requires GROQ_API_KEY)",
+]
