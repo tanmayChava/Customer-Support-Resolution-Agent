@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routes import router as api_router
+from app.api.runs import router as runs_router
 from app.config import get_settings
 from app.db.session import engine, get_db
 from app.services.exceptions import (
@@ -53,6 +54,7 @@ async def service_error_handler(_: Request, exc: ServiceError) -> JSONResponse:
 
 
 app.include_router(api_router)
+app.include_router(runs_router)
 
 
 @app.get("/health")
