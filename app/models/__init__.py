@@ -4,8 +4,11 @@ from app.models.policy import PolicyChunk, PolicyDocument
 from app.models.refund_operation import RefundOperation
 from app.models.returns import Return
 from app.models.ticket import Ticket
+from app.models.workflow import ActionProposal, Approval, WorkflowRun
 
 __all__ = [
+    "ActionProposal",
+    "Approval",
     "Customer",
     "Order",
     "PolicyChunk",
@@ -13,4 +16,5 @@ __all__ = [
     "RefundOperation",
     "Return",
     "Ticket",
+    "WorkflowRun",
 ]

@@ -149,6 +149,7 @@ async def execute_manual_refund(
     idempotency_key: str,
     amount_minor: int | None = None,
     ticket_id: uuid.UUID | None = None,
+    proposal_id: uuid.UUID | None = None,
     reason: str | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> RefundOperation:
@@ -205,6 +206,7 @@ async def execute_manual_refund(
     refund_op = RefundOperation(
         order_id=order_id,
         ticket_id=ticket_id,
+        proposal_id=proposal_id,
         idempotency_key=idempotency_key,
         amount_minor=refund_amount,
         currency=order.currency,

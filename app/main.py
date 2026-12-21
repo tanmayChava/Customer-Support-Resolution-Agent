@@ -6,9 +6,11 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.approvals import router as approvals_router
 from app.api.routes import router as api_router
 from app.api.runs import router as runs_router
 from app.config import get_settings
+from app.db.checkpointer import checkpointer_lifespan
 from app.db.session import engine, get_db
 from app.services.exceptions import (
     ConflictError,
@@ -23,10 +25,13 @@ settings = get_settings()
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Dispose the database engine on application shutdown."""
-    yield
-    await engine.dispose()
+async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+    """Initialize Postgres checkpointer on startup and dispose resources on shutdown."""
+    try:
+        async with checkpointer_lifespan(fastapi_app):
+            yield
+    finally:
+        await engine.dispose()
 
 
 app = FastAPI(
@@ -55,6 +60,7 @@ async def service_error_handler(_: Request, exc: ServiceError) -> JSONResponse:
 
 app.include_router(api_router)
 app.include_router(runs_router)
+app.include_router(approvals_router)
 
 
 @app.get("/health")

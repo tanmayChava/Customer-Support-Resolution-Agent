@@ -11,8 +11,9 @@ from app.schemas.workflow import (
 
 
 class SupportWorkflowState(TypedDict):
-    """State passed through the Step 2 single-agent support resolution graph."""
+    """State passed through the support resolution LangGraph workflow."""
 
+    run_id: str
     ticket_id: str
     ticket_subject: str
     ticket_description: str
@@ -21,7 +22,14 @@ class SupportWorkflowState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     investigation_steps: int
     verified_facts: dict[str, Any]
+    policy_citations: list[str]
     proposal: ResolutionProposal | None
     validation_outcome: ValidationOutcome | None
     final_action: ResolutionAction | None
+    proposal_id: str | None
+    approval_id: str | None
+    approval_decision: str | None
+    execution_status: str | None
+    execution_error: str | None
+    refund_operation_id: str | None
     customer_reply: str | None

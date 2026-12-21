@@ -11,6 +11,7 @@ from app.db.base import Base
 if TYPE_CHECKING:
     from app.models.order import Order
     from app.models.ticket import Ticket
+    from app.models.workflow import ActionProposal
 
 
 class RefundOperation(Base):
@@ -47,6 +48,12 @@ class RefundOperation(Base):
         nullable=True,
         index=True,
     )
+    proposal_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("action_proposals.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     idempotency_key: Mapped[str] = mapped_column(
         String(128), unique=True, nullable=False
     )
@@ -70,5 +77,8 @@ class RefundOperation(Base):
 
     order: Mapped["Order"] = relationship(back_populates="refund_operations")
     ticket: Mapped["Ticket | None"] = relationship(
+        back_populates="refund_operations"
+    )
+    proposal: Mapped["ActionProposal | None"] = relationship(
         back_populates="refund_operations"
     )

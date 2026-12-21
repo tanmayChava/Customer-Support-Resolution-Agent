@@ -2,22 +2,38 @@ import json
 import uuid
 from typing import Any
 
+import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import interrupt
 from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.ticket import Ticket
+from app.models.workflow import ActionProposal, Approval, WorkflowRun
 from app.schemas.workflow import (
     ResolutionAction,
     ResolutionProposal,
     ValidationOutcome,
 )
-from app.services.exceptions import ForbiddenError, NotFoundError
+from app.services.approvals import (
+    create_proposal_and_approval,
+    verify_approval_for_execution,
+)
+from app.services.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    UpstreamServiceError,
+    ValidationError,
+)
 from app.services.orders import get_order_for_customer
-from app.services.refunds import check_refund_eligibility
+from app.services.refunds import check_refund_eligibility, execute_manual_refund
 from app.tools.support_tools import SUPPORT_TOOLS
 from app.workflows.policies_temp import TEMP_POLICIES
 from app.workflows.state import SupportWorkflowState
@@ -55,8 +71,23 @@ def _extract_runtime(config: RunnableConfig) -> tuple[AsyncSession, uuid.UUID]:
     return db, customer_id
 
 
-def build_support_graph(chat_model: BaseChatModel) -> CompiledStateGraph:
-    """Build and compile the Step 2 single-agent support resolution LangGraph."""
+def _extract_payment_client(config: RunnableConfig) -> httpx.AsyncClient | None:
+    configurable = config.get("configurable") or {}
+    client = configurable.get("payment_client")
+    return client if isinstance(client, httpx.AsyncClient) else None
+
+
+def _format_minor_amount(amount_minor: int | None, currency: str) -> str:
+    if amount_minor is None:
+        return currency
+    return f"{amount_minor / 100:,.2f} {currency}"
+
+
+def build_support_graph(
+    chat_model: BaseChatModel,
+    checkpointer: BaseCheckpointSaver | None = None,
+) -> CompiledStateGraph:
+    """Build and compile the durable support resolution LangGraph workflow."""
     model_with_tools = chat_model.bind_tools(SUPPORT_TOOLS)
     structured_model = chat_model.with_structured_output(ResolutionProposal)
 
@@ -345,41 +376,402 @@ def build_support_graph(chat_model: BaseChatModel) -> CompiledStateGraph:
             "final_action": final_action,
         }
 
+    def route_after_validate(state: SupportWorkflowState) -> str:
+        final_action = state.get("final_action")
+        if (
+            final_action == ResolutionAction.REQUEST_REFUND_APPROVAL
+            or final_action == ResolutionAction.REQUEST_REFUND_APPROVAL.value
+        ):
+            return "create_approval_request"
+        return "generate_response"
+
+    async def create_approval_request(
+        state: SupportWorkflowState, config: RunnableConfig
+    ) -> dict[str, Any]:
+        db, customer_id = _extract_runtime(config)
+        run_id = uuid.UUID(state["run_id"])
+        ticket_id = uuid.UUID(state["ticket_id"])
+        proposal = state.get("proposal")
+        validation = state.get("validation_outcome")
+        verified_facts = dict(state.get("verified_facts") or {})
+
+        order_id = (
+            proposal.order_id
+            if proposal is not None and proposal.order_id is not None
+            else _try_parse_uuid(state.get("order_id"))
+        )
+        elig_fact = verified_facts.get("refund_eligibility_validation") or {}
+        amount_minor = (
+            validation.verified_amount_minor
+            if validation is not None
+            else None
+        )
+        currency = str(
+            elig_fact.get("currency")
+            or (proposal.currency if proposal is not None and proposal.currency else None)
+            or "USD"
+        ).upper()
+        policy_citations = list(state.get("policy_citations") or [])
+        reason = (
+            proposal.reason
+            if proposal is not None
+            else "Eligible refund awaiting human approval."
+        )
+        evidence_refs = list(proposal.evidence_refs) if proposal is not None else []
+
+        action_payload = {
+            "action": ResolutionAction.REQUEST_REFUND_APPROVAL.value,
+            "order_id": str(order_id) if order_id is not None else None,
+            "customer_id": str(customer_id),
+            "ticket_id": str(ticket_id),
+            "amount_minor": amount_minor,
+            "currency": currency,
+            "reason": reason,
+            "evidence_refs": evidence_refs,
+            "policy_citations": policy_citations,
+            "verified_facts": verified_facts,
+        }
+
+        action_proposal, approval = await create_proposal_and_approval(
+            db, run_id=run_id, payload=action_payload, ttl_minutes=60
+        )
+
+        amount_label = _format_minor_amount(amount_minor, currency)
+        pending_reply = (
+            f"Your return is eligible for a refund of {amount_label}. "
+            "A refund approval request has been submitted and is awaiting approval "
+            "from a human reviewer."
+        )
+
+        workflow_run = (
+            await db.execute(select(WorkflowRun).where(WorkflowRun.id == run_id))
+        ).scalar_one_or_none()
+        if workflow_run is not None:
+            workflow_run.status = "awaiting_approval"
+            workflow_run.category = state.get("category")
+            workflow_run.final_action = ResolutionAction.REQUEST_REFUND_APPROVAL.value
+            workflow_run.customer_message = pending_reply
+            workflow_run.verified_facts = verified_facts
+
+        ticket = (
+            await db.execute(select(Ticket).where(Ticket.id == ticket_id))
+        ).scalar_one_or_none()
+        if ticket is not None:
+            ticket.status = "awaiting_approval"
+
+        await db.commit()
+
+        return {
+            "proposal_id": str(action_proposal.id),
+            "approval_id": str(approval.id),
+            "customer_reply": pending_reply,
+        }
+
+    def wait_for_approval(state: SupportWorkflowState) -> dict[str, Any]:
+        """Side-effect-free pause node; resumes after human reviewer decision."""
+        resume_payload = interrupt(
+            {
+                "approval_id": state["approval_id"],
+                "proposal_id": state["proposal_id"],
+            }
+        )
+        decision = None
+        if isinstance(resume_payload, dict):
+            decision = resume_payload.get("decision")
+        return {"approval_decision": decision}
+
+    async def revalidate_and_execute(
+        state: SupportWorkflowState, config: RunnableConfig
+    ) -> dict[str, Any]:
+        db, _ = _extract_runtime(config)
+        payment_client = _extract_payment_client(config)
+        proposal_id = uuid.UUID(str(state["proposal_id"]))
+        approval_id = uuid.UUID(str(state["approval_id"]))
+        run_id = uuid.UUID(str(state["run_id"]))
+        ticket_id = uuid.UUID(str(state["ticket_id"]))
+        verified_facts = dict(state.get("verified_facts") or {})
+
+        approval_row = (
+            await db.execute(select(Approval).where(Approval.id == approval_id))
+        ).scalar_one_or_none()
+        if approval_row is not None and approval_row.decision == "rejected":
+            proposal_row = (
+                await db.execute(
+                    select(ActionProposal).where(ActionProposal.id == proposal_id)
+                )
+            ).scalar_one_or_none()
+            if proposal_row is not None:
+                proposal_row.status = "rejected"
+            run_row = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == run_id))
+            ).scalar_one_or_none()
+            if run_row is not None:
+                run_row.status = "completed"
+                run_row.final_action = "refund_rejected"
+            ticket_row = (
+                await db.execute(select(Ticket).where(Ticket.id == ticket_id))
+            ).scalar_one_or_none()
+            if ticket_row is not None:
+                ticket_row.status = "closed"
+            verified_facts["execution_outcome"] = {
+                "status": "rejected",
+                "reason": approval_row.decision_reason
+                or "Refund request was rejected by a human reviewer.",
+            }
+            if run_row is not None:
+                run_row.verified_facts = verified_facts
+            await db.commit()
+            return {
+                "execution_status": "rejected",
+                "execution_error": verified_facts["execution_outcome"]["reason"],
+                "refund_operation_id": None,
+                "verified_facts": verified_facts,
+            }
+
+        try:
+            verified = await verify_approval_for_execution(
+                db, proposal_id=proposal_id, approval_id=approval_id
+            )
+        except (ConflictError, ValidationError, NotFoundError) as exc:
+            await db.rollback()
+            proposal_row = (
+                await db.execute(
+                    select(ActionProposal).where(ActionProposal.id == proposal_id)
+                )
+            ).scalar_one_or_none()
+            if proposal_row is not None:
+                proposal_row.status = "expired"
+            run_row = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == run_id))
+            ).scalar_one_or_none()
+            if run_row is not None:
+                run_row.status = "escalated"
+                run_row.final_action = "refund_blocked"
+            ticket_row = (
+                await db.execute(select(Ticket).where(Ticket.id == ticket_id))
+            ).scalar_one_or_none()
+            if ticket_row is not None:
+                ticket_row.status = "escalated"
+            verified_facts["execution_outcome"] = {
+                "status": "expired",
+                "reason": str(exc),
+            }
+            if run_row is not None:
+                run_row.verified_facts = verified_facts
+            await db.commit()
+            return {
+                "execution_status": "expired",
+                "execution_error": str(exc),
+                "refund_operation_id": None,
+                "verified_facts": verified_facts,
+            }
+
+        order_id = verified.eligibility.order_id
+        amount_minor = (
+            verified.proposal.payload.get("amount_minor")
+            or verified.eligibility.refundable_amount_minor
+        )
+        idempotency_key = f"proposal-{proposal_id}"
+
+        try:
+            refund_op = await execute_manual_refund(
+                db,
+                order_id=order_id,
+                customer_id=verified.workflow_run.customer_id,
+                idempotency_key=idempotency_key,
+                amount_minor=amount_minor,
+                ticket_id=ticket_id,
+                proposal_id=proposal_id,
+                reason=verified.proposal.payload.get("reason"),
+                http_client=payment_client,
+            )
+        except ConflictError as exc:
+            await db.rollback()
+            proposal_row = (
+                await db.execute(
+                    select(ActionProposal).where(ActionProposal.id == proposal_id)
+                )
+            ).scalar_one_or_none()
+            if proposal_row is not None:
+                proposal_row.status = "expired"
+            run_row = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == run_id))
+            ).scalar_one_or_none()
+            if run_row is not None:
+                run_row.status = "escalated"
+                run_row.final_action = "refund_blocked"
+            ticket_row = (
+                await db.execute(select(Ticket).where(Ticket.id == ticket_id))
+            ).scalar_one_or_none()
+            if ticket_row is not None:
+                ticket_row.status = "escalated"
+            verified_facts["execution_outcome"] = {
+                "status": "expired",
+                "reason": str(exc),
+            }
+            if run_row is not None:
+                run_row.verified_facts = verified_facts
+            await db.commit()
+            return {
+                "execution_status": "expired",
+                "execution_error": str(exc),
+                "refund_operation_id": None,
+                "verified_facts": verified_facts,
+            }
+        except UpstreamServiceError as exc:
+            proposal_row = (
+                await db.execute(
+                    select(ActionProposal).where(ActionProposal.id == proposal_id)
+                )
+            ).scalar_one_or_none()
+            if proposal_row is not None:
+                proposal_row.status = "failed"
+            run_row = (
+                await db.execute(select(WorkflowRun).where(WorkflowRun.id == run_id))
+            ).scalar_one_or_none()
+            if run_row is not None:
+                run_row.status = "failed"
+                run_row.final_action = "refund_failed"
+            ticket_row = (
+                await db.execute(select(Ticket).where(Ticket.id == ticket_id))
+            ).scalar_one_or_none()
+            if ticket_row is not None:
+                ticket_row.status = "escalated"
+            verified_facts["execution_outcome"] = {
+                "status": "failed",
+                "reason": str(exc),
+            }
+            if run_row is not None:
+                run_row.verified_facts = verified_facts
+            await db.commit()
+            return {
+                "execution_status": "failed",
+                "execution_error": str(exc),
+                "refund_operation_id": None,
+                "verified_facts": verified_facts,
+            }
+
+        proposal_row = (
+            await db.execute(
+                select(ActionProposal).where(ActionProposal.id == proposal_id)
+            )
+        ).scalar_one_or_none()
+        if proposal_row is not None:
+            proposal_row.status = "executed"
+        run_row = (
+            await db.execute(select(WorkflowRun).where(WorkflowRun.id == run_id))
+        ).scalar_one_or_none()
+        if run_row is not None:
+            run_row.status = "completed"
+            run_row.final_action = "refund_executed"
+        ticket_row = (
+            await db.execute(select(Ticket).where(Ticket.id == ticket_id))
+        ).scalar_one_or_none()
+        if ticket_row is not None:
+            ticket_row.status = "resolved"
+
+        verified_facts["execution_outcome"] = {
+            "status": "executed",
+            "refund_operation_id": str(refund_op.id),
+            "amount_minor": refund_op.amount_minor,
+            "currency": refund_op.currency,
+        }
+        if run_row is not None:
+            run_row.verified_facts = verified_facts
+        await db.commit()
+
+        return {
+            "execution_status": "executed",
+            "execution_error": None,
+            "refund_operation_id": str(refund_op.id),
+            "verified_facts": verified_facts,
+        }
+
     async def generate_response(
         state: SupportWorkflowState, config: RunnableConfig
     ) -> dict[str, Any]:
         validation = state.get("validation_outcome")
         final_action = state.get("final_action") or ResolutionAction.ESCALATE
         verified_facts = state.get("verified_facts") or {}
+        execution_status = state.get("execution_status")
+
+        if execution_status == "executed":
+            system_instruction = (
+                "Write a concise, helpful reply to the customer confirming that their "
+                "approved refund has been executed using strictly the exact details in "
+                "verified_facts.execution_outcome. Never invent facts or reveal another "
+                "customer's data."
+            )
+        elif execution_status == "rejected":
+            system_instruction = (
+                "Write a concise, polite reply to the customer explaining that their "
+                "refund request was rejected after human review, grounded strictly in "
+                "verified_facts.execution_outcome. NEVER claim a refund has been issued."
+            )
+        elif execution_status in ("expired", "failed"):
+            system_instruction = (
+                "Write a concise, helpful reply to the customer explaining that the "
+                "refund approval could not be executed (expired, ineligible, or payment "
+                "error) and has been escalated for further review, grounded strictly in "
+                "verified_facts.execution_outcome. NEVER claim a refund has been issued."
+            )
+        else:
+            system_instruction = (
+                "Write a concise, helpful reply to the customer grounded strictly in "
+                "verified_facts and validation_outcome. Never invent facts, never reveal "
+                "another customer's data, and NEVER claim a refund has already been executed."
+            )
+
+        final_action_value = (
+            final_action.value
+            if isinstance(final_action, ResolutionAction)
+            else str(final_action)
+        )
+        validation_payload = (
+            validation.model_dump(mode="json")
+            if isinstance(validation, ValidationOutcome)
+            else validation
+        )
 
         prompt = [
-            SystemMessage(
-                content=(
-                    "Write a concise, helpful reply to the customer grounded strictly in "
-                    "verified_facts and validation_outcome. Never invent facts, never reveal "
-                    "another customer's data, and NEVER claim a refund has already been executed."
-                )
-            ),
+            SystemMessage(content=system_instruction),
             HumanMessage(
                 content=json.dumps(
                     {
-                        "final_action": final_action.value,
-                        "validation_outcome": (
-                            validation.model_dump(mode="json") if validation else None
-                        ),
+                        "final_action": final_action_value,
+                        "execution_status": execution_status,
+                        "validation_outcome": validation_payload,
                         "verified_facts": verified_facts,
                     }
                 )
             ),
         ]
         reply_msg = await chat_model.ainvoke(prompt, config=config)
-        return {"customer_reply": str(reply_msg.content).strip()}
+        reply_text = str(reply_msg.content).strip()
+
+        raw_run_id = state.get("run_id")
+        if raw_run_id:
+            db, _ = _extract_runtime(config)
+            run_row = (
+                await db.execute(
+                    select(WorkflowRun).where(WorkflowRun.id == uuid.UUID(str(raw_run_id)))
+                )
+            ).scalar_one_or_none()
+            if run_row is not None:
+                run_row.customer_message = reply_text
+                run_row.verified_facts = verified_facts
+                await db.commit()
+
+        return {"customer_reply": reply_text}
 
     graph = StateGraph(SupportWorkflowState)
     graph.add_node("classify_complaint", classify_complaint)
     graph.add_node("investigate", investigate)
     graph.add_node("propose_resolution", propose_resolution)
     graph.add_node("validate_proposal", validate_proposal)
+    graph.add_node("create_approval_request", create_approval_request)
+    graph.add_node("wait_for_approval", wait_for_approval)
+    graph.add_node("revalidate_and_execute", revalidate_and_execute)
     graph.add_node("generate_response", generate_response)
 
     graph.add_edge(START, "classify_complaint")
@@ -393,7 +785,17 @@ def build_support_graph(chat_model: BaseChatModel) -> CompiledStateGraph:
         },
     )
     graph.add_edge("propose_resolution", "validate_proposal")
-    graph.add_edge("validate_proposal", "generate_response")
+    graph.add_conditional_edges(
+        "validate_proposal",
+        route_after_validate,
+        {
+            "create_approval_request": "create_approval_request",
+            "generate_response": "generate_response",
+        },
+    )
+    graph.add_edge("create_approval_request", "wait_for_approval")
+    graph.add_edge("wait_for_approval", "revalidate_and_execute")
+    graph.add_edge("revalidate_and_execute", "generate_response")
     graph.add_edge("generate_response", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)

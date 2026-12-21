@@ -20,7 +20,7 @@ class Ticket(Base):
     __tablename__ = "tickets"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('open', 'in_progress', 'resolved', 'escalated', 'closed')",
+            "status IN ('open', 'in_progress', 'awaiting_approval', 'resolved', 'escalated', 'closed')",
             name="valid_status",
         ),
     )

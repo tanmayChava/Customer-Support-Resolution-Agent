@@ -11,7 +11,7 @@ from app.api.runs import get_chat_model, get_tool_http_client
 from app.config import Settings, get_settings
 from app.db.session import async_session_maker
 from app.main import app
-from app.models import Ticket
+from app.models import Ticket, WorkflowRun
 from mock_services.main import app as mock_app
 from scripts.seed_data import ALICE_ID, ORDER_ELIGIBLE_RETURN_ID
 
@@ -65,17 +65,21 @@ async def test_live_groq_eligible_return_smoke() -> None:
 
         app.dependency_overrides[get_tool_http_client] = _override_http
         try:
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
-            ) as client:
-                resp = await client.post(
-                    f"/tickets/{ticket_id}/runs",
-                    headers={"X-Customer-Subject": str(ALICE_ID)},
-                )
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+                ) as client:
+                    resp = await client.post(
+                        f"/tickets/{ticket_id}/runs",
+                        headers={"X-Customer-Subject": str(ALICE_ID)},
+                    )
         finally:
             app.dependency_overrides.clear()
             async with async_session_maker() as session:
                 async with session.begin():
+                    await session.execute(
+                        delete(WorkflowRun).where(WorkflowRun.ticket_id == ticket_id)
+                    )
                     await session.execute(delete(Ticket).where(Ticket.id == ticket_id))
 
     assert resp.status_code == 200

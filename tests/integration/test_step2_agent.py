@@ -9,13 +9,18 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable, RunnableLambda
+from langgraph.checkpoint.memory import MemorySaver
 from pydantic import BaseModel
 from sqlalchemy import delete, select
 
-from app.api.runs import get_chat_model, get_tool_http_client
+from app.api.runs import (
+    get_chat_model,
+    get_tool_http_client,
+    get_workflow_checkpointer,
+)
 from app.db.session import async_session_maker, engine
 from app.main import app
-from app.models import Order, RefundOperation, Return, Ticket
+from app.models import Order, RefundOperation, Return, Ticket, WorkflowRun
 from app.schemas.workflow import ResolutionAction, ResolutionProposal
 from mock_services.main import app as mock_app
 from scripts.seed_data import (
@@ -145,6 +150,11 @@ async def step2_test_data() -> AsyncGenerator[dict[str, uuid.UUID], None]:
             async with session.begin():
                 if created_ticket_ids:
                     await session.execute(
+                        delete(WorkflowRun).where(
+                            WorkflowRun.ticket_id.in_(created_ticket_ids)
+                        )
+                    )
+                    await session.execute(
                         delete(Ticket).where(Ticket.id.in_(created_ticket_ids))
                     )
                 await session.execute(
@@ -252,6 +262,7 @@ def _make_api_client(chat_model: BaseChatModel) -> httpx.AsyncClient:
     shipping_client = httpx.AsyncClient(
         transport=mock_transport, base_url="http://mock-services"
     )
+    checkpointer = MemorySaver()
 
     async def _override_chat() -> BaseChatModel:
         return chat_model
@@ -259,8 +270,12 @@ def _make_api_client(chat_model: BaseChatModel) -> httpx.AsyncClient:
     async def _override_http() -> AsyncGenerator[httpx.AsyncClient | None, None]:
         yield shipping_client
 
+    def _override_checkpointer() -> MemorySaver:
+        return checkpointer
+
     app.dependency_overrides[get_chat_model] = _override_chat
     app.dependency_overrides[get_tool_http_client] = _override_http
+    app.dependency_overrides[get_workflow_checkpointer] = _override_checkpointer
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"
     )
