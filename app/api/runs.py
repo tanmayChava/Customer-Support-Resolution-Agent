@@ -15,21 +15,24 @@ from app.auth.dependencies import get_authenticated_customer_id
 from app.config import get_settings
 from app.db.checkpointer import get_checkpointer
 from app.db.session import get_db
+from app.models.audit import AuditEvent
 from app.models.refund_operation import RefundOperation
 from app.models.ticket import Ticket
 from app.models.workflow import ActionProposal, Approval, WorkflowRun
-from app.schemas.workflow import ResolutionAction, ResolutionProposal, RunResponse
-from app.services.exceptions import ForbiddenError, NotFoundError
-from app.workflows.graph import build_support_graph
+from app.schemas.workflow import (
+    AuditEventResponse,
+    ResolutionAction,
+    ResolutionProposal,
+    RunAcceptedResponse,
+    RunMessageRequest,
+    RunResponse,
+    ValidationOutcome,
+)
+from app.services.audit import record_audit_event
+from app.services.exceptions import ConflictError, ForbiddenError, NotFoundError
+from app.services.runner import launch_workflow_run, resume_clarification_run
 
 router = APIRouter()
-
-_ACTION_TO_RUN_STATUS: dict[ResolutionAction, str] = {
-    ResolutionAction.REQUEST_REFUND_APPROVAL: "awaiting_approval",
-    ResolutionAction.ANSWER_ONLY: "completed",
-    ResolutionAction.ASK_CLARIFICATION: "needs_clarification",
-    ResolutionAction.ESCALATE: "escalated",
-}
 
 
 async def get_chat_model() -> BaseChatModel:
@@ -68,7 +71,11 @@ def _coerce_resolution_action(raw: str | None) -> ResolutionAction:
         return ResolutionAction.ESCALATE
 
 
-@router.post("/tickets/{ticket_id}/runs", response_model=RunResponse)
+@router.post(
+    "/tickets/{ticket_id}/runs",
+    response_model=RunAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 async def create_ticket_run(
     ticket_id: uuid.UUID,
     customer_id: uuid.UUID = Depends(get_authenticated_customer_id),
@@ -77,8 +84,8 @@ async def create_ticket_run(
     http_client: httpx.AsyncClient | None = Depends(get_tool_http_client),
     payment_client: httpx.AsyncClient | None = Depends(get_payment_client),
     checkpointer: BaseCheckpointSaver = Depends(get_workflow_checkpointer),
-) -> RunResponse:
-    """Create a durable workflow_runs row and run the support graph to completion or interrupt."""
+) -> RunAcceptedResponse:
+    """Persist a workflow_runs row, start execution asynchronously, and return 202 Accepted."""
     result = await db.execute(select(Ticket).where(Ticket.id == ticket_id))
     ticket = result.scalar_one_or_none()
     if ticket is None:
@@ -99,7 +106,6 @@ async def create_ticket_run(
     await db.commit()
     await db.refresh(workflow_run)
 
-    graph = build_support_graph(chat_model, checkpointer=checkpointer)
     initial_state = {
         "run_id": str(workflow_run.id),
         "ticket_id": str(ticket.id),
@@ -117,84 +123,33 @@ async def create_ticket_run(
         "proposal_id": None,
         "approval_id": None,
         "approval_decision": None,
+        "clarification_rounds": 0,
+        "clarification_message": None,
         "execution_status": None,
         "execution_error": None,
         "refund_operation_id": None,
+        "pending_ticket_status": None,
+        "pending_run_status": None,
+        "pending_final_action": None,
         "customer_reply": None,
     }
-    config = {
-        "recursion_limit": 25,
-        "configurable": {
-            "thread_id": thread_id,
-            "db": db,
-            "authenticated_customer_id": customer_id,
-            **({"http_client": http_client} if http_client is not None else {}),
-            **(
-                {"payment_client": payment_client}
-                if payment_client is not None
-                else {}
-            ),
-        },
-    }
 
-    final_state = await graph.ainvoke(initial_state, config=config)
-    interrupts = final_state.get("__interrupt__") or []
-
-    if interrupts:
-        interrupt_val = getattr(interrupts[0], "value", None)
-        if not isinstance(interrupt_val, dict):
-            interrupt_val = {}
-        raw_approval_id = interrupt_val.get("approval_id") or final_state.get(
-            "approval_id"
-        )
-        raw_proposal_id = interrupt_val.get("proposal_id") or final_state.get(
-            "proposal_id"
-        )
-        approval_uuid = uuid.UUID(str(raw_approval_id)) if raw_approval_id else None
-        proposal_uuid = uuid.UUID(str(raw_proposal_id)) if raw_proposal_id else None
-
-        return RunResponse(
-            run_id=workflow_run.id,
-            ticket_id=ticket.id,
-            thread_id=thread_id,
-            action=ResolutionAction.REQUEST_REFUND_APPROVAL,
-            status="awaiting_approval",
-            requires_human_approval=True,
-            proposal=final_state.get("proposal"),
-            validation=final_state.get("validation_outcome"),
-            proposal_id=proposal_uuid,
-            approval_id=approval_uuid,
-            approval_status="pending",
-            customer_message=final_state.get("customer_reply"),
-            verified_facts=final_state.get("verified_facts") or {},
-            policy_citations=list(final_state.get("policy_citations") or []),
-            refund_operation_id=None,
-        )
-
-    final_action: ResolutionAction = (
-        final_state.get("final_action") or ResolutionAction.ESCALATE
+    launch_workflow_run(
+        run_id=workflow_run.id,
+        thread_id=thread_id,
+        customer_id=customer_id,
+        initial_state=initial_state,
+        chat_model=chat_model,
+        checkpointer=checkpointer,
+        http_client=http_client,
+        payment_client=payment_client,
     )
-    run_status = _ACTION_TO_RUN_STATUS.get(final_action, "completed")
-    workflow_run.status = run_status
-    workflow_run.category = final_state.get("category")
-    workflow_run.final_action = final_action.value
-    workflow_run.customer_message = final_state.get("customer_reply")
-    workflow_run.verified_facts = final_state.get("verified_facts") or {}
-    await db.commit()
 
-    return RunResponse(
+    return RunAcceptedResponse(
         run_id=workflow_run.id,
         ticket_id=ticket.id,
         thread_id=thread_id,
-        action=final_action,
-        status=run_status,
-        requires_human_approval=False,
-        proposal=final_state.get("proposal"),
-        validation=final_state.get("validation_outcome"),
-        customer_message=final_state.get("customer_reply"),
-        verified_facts=final_state.get("verified_facts") or {},
-        policy_citations=list(final_state.get("policy_citations") or []),
-        refund_operation_id=None,
+        status="running",
     )
 
 
@@ -259,6 +214,23 @@ async def get_run(
         except Exception:
             proposal_model = None
 
+    verified_facts = dict(workflow_run.verified_facts or {})
+    validation_model: ValidationOutcome | None = None
+    raw_validation = verified_facts.get("validation_outcome")
+    if isinstance(raw_validation, dict):
+        try:
+            validation_model = ValidationOutcome.model_validate(raw_validation)
+        except Exception:
+            validation_model = None
+
+    if isinstance(verified_facts.get("proposal_snapshot"), dict):
+        try:
+            proposal_model = ResolutionProposal.model_validate(
+                verified_facts["proposal_snapshot"]
+            )
+        except Exception:
+            pass
+
     return RunResponse(
         run_id=workflow_run.id,
         ticket_id=workflow_run.ticket_id,
@@ -267,12 +239,99 @@ async def get_run(
         status=workflow_run.status,
         requires_human_approval=(workflow_run.status == "awaiting_approval"),
         proposal=proposal_model,
-        validation=None,
+        validation=validation_model,
         proposal_id=action_proposal.id if action_proposal is not None else None,
         approval_id=approval.id if approval is not None else None,
         approval_status=approval.decision if approval is not None else None,
         customer_message=workflow_run.customer_message,
-        verified_facts=dict(workflow_run.verified_facts or {}),
+        verified_facts=verified_facts,
         policy_citations=policy_citations,
         refund_operation_id=refund_op_id,
+    )
+
+
+@router.get("/runs/{run_id}/events", response_model=list[AuditEventResponse])
+async def get_run_events(
+    run_id: uuid.UUID,
+    customer_id: uuid.UUID = Depends(get_authenticated_customer_id),
+    db: AsyncSession = Depends(get_db),
+) -> list[AuditEventResponse]:
+    """Return the redacted audit_events timeline for a customer-owned workflow run."""
+    workflow_run = (
+        await db.execute(select(WorkflowRun).where(WorkflowRun.id == run_id))
+    ).scalar_one_or_none()
+    if workflow_run is None:
+        raise NotFoundError(f"Workflow run {run_id} not found")
+    if workflow_run.customer_id != customer_id:
+        raise ForbiddenError("You do not have access to this workflow run")
+
+    events = (
+        await db.execute(
+            select(AuditEvent)
+            .where(AuditEvent.run_id == workflow_run.id)
+            .order_by(AuditEvent.created_at.asc())
+        )
+    ).scalars().all()
+    return [AuditEventResponse.model_validate(event) for event in events]
+
+
+@router.post(
+    "/runs/{run_id}/messages",
+    response_model=RunAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def post_run_message(
+    run_id: uuid.UUID,
+    body: RunMessageRequest,
+    customer_id: uuid.UUID = Depends(get_authenticated_customer_id),
+    db: AsyncSession = Depends(get_db),
+    chat_model: BaseChatModel = Depends(get_chat_model),
+    http_client: httpx.AsyncClient | None = Depends(get_tool_http_client),
+    payment_client: httpx.AsyncClient | None = Depends(get_payment_client),
+    checkpointer: BaseCheckpointSaver = Depends(get_workflow_checkpointer),
+) -> RunAcceptedResponse:
+    """Resume a clarification-paused workflow run with the customer's reply."""
+    workflow_run = (
+        await db.execute(select(WorkflowRun).where(WorkflowRun.id == run_id))
+    ).scalar_one_or_none()
+    if workflow_run is None:
+        raise NotFoundError(f"Workflow run {run_id} not found")
+    if workflow_run.customer_id != customer_id:
+        raise ForbiddenError("You do not have access to this workflow run")
+    if workflow_run.status != "needs_clarification":
+        raise ConflictError(
+            f"Run {run_id} is not awaiting clarification (status={workflow_run.status})"
+        )
+
+    workflow_run.status = "running"
+    await record_audit_event(
+        db,
+        actor=f"customer:{customer_id}",
+        event_type="customer_clarification_received",
+        run_id=workflow_run.id,
+        payload={
+            "message": body.message,
+            "order_id": str(body.order_id) if body.order_id else None,
+        },
+        commit=False,
+    )
+    await db.commit()
+
+    resume_clarification_run(
+        run_id=workflow_run.id,
+        thread_id=workflow_run.thread_id,
+        customer_id=customer_id,
+        message=body.message,
+        order_id=body.order_id,
+        chat_model=chat_model,
+        checkpointer=checkpointer,
+        http_client=http_client,
+        payment_client=payment_client,
+    )
+
+    return RunAcceptedResponse(
+        run_id=workflow_run.id,
+        ticket_id=workflow_run.ticket_id,
+        thread_id=workflow_run.thread_id,
+        status="running",
     )

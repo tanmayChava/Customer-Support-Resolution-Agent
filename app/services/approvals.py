@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.workflow import ActionProposal, Approval, WorkflowRun
+from app.services.audit import record_audit_event
 from app.services.exceptions import ConflictError, NotFoundError, ValidationError
 from app.services.refunds import RefundEligibilityResult, check_refund_eligibility
 
@@ -140,6 +141,20 @@ async def record_reviewer_decision(
     approval.decision_reason = reason
     approval.decided_at = db_now
     proposal.status = normalized_decision
+
+    await record_audit_event(
+        db,
+        actor=cleaned_reviewer,
+        event_type="approval_decided",
+        run_id=proposal.run_id,
+        payload={
+            "approval_id": str(approval.id),
+            "proposal_id": str(proposal.id),
+            "decision": normalized_decision,
+            "reason": reason,
+        },
+        commit=False,
+    )
 
     await db.commit()
     await db.refresh(approval)

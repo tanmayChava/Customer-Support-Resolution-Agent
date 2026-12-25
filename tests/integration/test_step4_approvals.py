@@ -29,6 +29,7 @@ from app.models import (
 )
 from app.schemas.workflow import ResolutionAction, ResolutionProposal
 from app.services.approvals import record_reviewer_decision
+from app.services.runner import wait_for_run_tasks
 from app.workflows.graph import build_support_graph
 from mock_services.main import app as mock_app
 from scripts.seed_data import ALICE_ID, BOB_ID, seed
@@ -270,6 +271,18 @@ def _configure_overrides(
     )
 
 
+async def _start_and_wait(
+    client: httpx.AsyncClient,
+    ticket_id: uuid.UUID,
+    headers: dict[str, str],
+) -> httpx.Response:
+    accepted = await client.post(f"/tickets/{ticket_id}/runs", headers=headers)
+    assert accepted.status_code == 202
+    run_id = accepted.json()["run_id"]
+    await wait_for_run_tasks()
+    return await client.get(f"/runs/{run_id}", headers=headers)
+
+
 async def test_happy_path_pause_restart_approve_executes_once(
     approval_case: dict[str, uuid.UUID],
 ) -> None:
@@ -284,9 +297,10 @@ async def test_happy_path_pause_restart_approve_executes_once(
         )
         try:
             async with client:
-                run_resp = await client.post(
-                    f"/tickets/{ticket_id}/runs",
-                    headers={"X-Customer-Subject": str(ALICE_ID)},
+                run_resp = await _start_and_wait(
+                    client,
+                    ticket_id,
+                    {"X-Customer-Subject": str(ALICE_ID)},
                 )
                 assert run_resp.status_code == 200
                 run_body = run_resp.json()
@@ -394,9 +408,10 @@ async def test_rejection_path_makes_no_payment_and_closes_ticket(
         )
         try:
             async with client:
-                run_resp = await client.post(
-                    f"/tickets/{ticket_id}/runs",
-                    headers={"X-Customer-Subject": str(ALICE_ID)},
+                run_resp = await _start_and_wait(
+                    client,
+                    ticket_id,
+                    {"X-Customer-Subject": str(ALICE_ID)},
                 )
                 assert run_resp.status_code == 200
                 approval_id = uuid.UUID(run_resp.json()["approval_id"])
@@ -442,9 +457,10 @@ async def test_expired_approval_blocks_execution_and_marks_proposal_expired(
         )
         try:
             async with client:
-                run_resp = await client.post(
-                    f"/tickets/{ticket_id}/runs",
-                    headers={"X-Customer-Subject": str(ALICE_ID)},
+                run_resp = await _start_and_wait(
+                    client,
+                    ticket_id,
+                    {"X-Customer-Subject": str(ALICE_ID)},
                 )
                 assert run_resp.status_code == 200
                 run_body = run_resp.json()
@@ -523,9 +539,10 @@ async def test_customer_token_rejected_with_403_on_approval_endpoints(
         )
         try:
             async with client:
-                run_resp = await client.post(
-                    f"/tickets/{ticket_id}/runs",
-                    headers={"X-Customer-Subject": str(ALICE_ID)},
+                run_resp = await _start_and_wait(
+                    client,
+                    ticket_id,
+                    {"X-Customer-Subject": str(ALICE_ID)},
                 )
                 assert run_resp.status_code == 200
                 approval_id = run_resp.json()["approval_id"]
@@ -574,9 +591,10 @@ async def test_stale_already_refunded_order_blocks_payment(
         )
         try:
             async with client:
-                run_resp = await client.post(
-                    f"/tickets/{ticket_id}/runs",
-                    headers={"X-Customer-Subject": str(ALICE_ID)},
+                run_resp = await _start_and_wait(
+                    client,
+                    ticket_id,
+                    {"X-Customer-Subject": str(ALICE_ID)},
                 )
                 assert run_resp.status_code == 200
                 run_body = run_resp.json()

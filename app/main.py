@@ -20,15 +20,17 @@ from app.services.exceptions import (
     UpstreamServiceError,
     ValidationError,
 )
+from app.services.runner import reconcile_unfinished_operations
 
 settings = get_settings()
 
 
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize Postgres checkpointer on startup and dispose resources on shutdown."""
+    """Initialize Postgres checkpointer, reconcile unfinished refunds, and dispose on shutdown."""
     try:
         async with checkpointer_lifespan(fastapi_app):
+            await reconcile_unfinished_operations()
             yield
     finally:
         await engine.dispose()

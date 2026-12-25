@@ -4,12 +4,12 @@ from collections.abc import AsyncGenerator
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
 
 from app.api.routes import get_payment_client
 from app.db.session import async_session_maker, engine
 from app.main import app
-from app.models import Order, RefundOperation, Ticket
+from app.models import Order, RefundOperation, Ticket, WorkflowRun
 from mock_services.main import app as mock_app
 from scripts.seed_data import (
     ALICE_ID,
@@ -60,6 +60,14 @@ async def clean_eligible_order() -> AsyncGenerator[None, None]:
                 await session.execute(
                     delete(RefundOperation).where(
                         RefundOperation.order_id == ORDER_ELIGIBLE_RETURN_ID
+                    )
+                )
+                ticket_subq = select(Ticket.id).where(
+                    Ticket.order_id == ORDER_ELIGIBLE_RETURN_ID
+                )
+                await session.execute(
+                    delete(WorkflowRun).where(
+                        WorkflowRun.ticket_id.in_(ticket_subq)
                     )
                 )
                 await session.execute(

@@ -29,7 +29,12 @@ class SupportWorkflowState(TypedDict):
     proposal_id: str | None
     approval_id: str | None
     approval_decision: str | None
+    clarification_rounds: int
+    clarification_message: str | None
     execution_status: str | None
     execution_error: str | None
     refund_operation_id: str | None
+    pending_ticket_status: str | None
+    pending_run_status: str | None
+    pending_final_action: str | None
     customer_reply: str | None

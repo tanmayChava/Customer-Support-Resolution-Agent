@@ -93,6 +93,37 @@ class ApprovalDecisionRequest(BaseModel):
     reason: str | None = None
 
 
+class RunAcceptedResponse(BaseModel):
+    """202 Accepted response returned when a workflow run or resume is scheduled."""
+
+    run_id: uuid.UUID
+    ticket_id: uuid.UUID
+    thread_id: str
+    status: str
+
+
+class RunMessageRequest(BaseModel):
+    """Customer clarification reply resuming a paused clarification workflow."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(min_length=1, max_length=4000)
+    order_id: uuid.UUID | None = None
+
+
+class AuditEventResponse(BaseModel):
+    """Redacted audit event timeline entry for a workflow run."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    run_id: uuid.UUID | None = None
+    actor: str
+    event_type: str
+    redacted_payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
 class ApprovalDecisionResponse(BaseModel):
     """Outcome after recording a reviewer decision and resuming the workflow thread."""
 

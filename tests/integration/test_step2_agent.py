@@ -22,6 +22,7 @@ from app.db.session import async_session_maker, engine
 from app.main import app
 from app.models import Order, RefundOperation, Return, Ticket, WorkflowRun
 from app.schemas.workflow import ResolutionAction, ResolutionProposal
+from app.services.runner import wait_for_run_tasks
 from mock_services.main import app as mock_app
 from scripts.seed_data import (
     ALICE_ID,
@@ -281,6 +282,18 @@ def _make_api_client(chat_model: BaseChatModel) -> httpx.AsyncClient:
     )
 
 
+async def _post_run_and_wait(
+    client: httpx.AsyncClient,
+    ticket_id: uuid.UUID,
+    headers: dict[str, str],
+) -> httpx.Response:
+    start_resp = await client.post(f"/tickets/{ticket_id}/runs", headers=headers)
+    assert start_resp.status_code == 202
+    run_id = start_resp.json()["run_id"]
+    await wait_for_run_tasks()
+    return await client.get(f"/runs/{run_id}", headers=headers)
+
+
 async def test_eligible_refund_requests_approval_without_executing(
     step2_test_data: dict[str, uuid.UUID],
 ) -> None:
@@ -323,9 +336,10 @@ async def test_eligible_refund_requests_approval_without_executing(
 
     async with _make_api_client(fake_llm) as client:
         try:
-            resp = await client.post(
-                f"/tickets/{step2_test_data['ticket_eligible']}/runs",
-                headers={"X-Customer-Subject": str(ALICE_ID)},
+            resp = await _post_run_and_wait(
+                client,
+                step2_test_data["ticket_eligible"],
+                {"X-Customer-Subject": str(ALICE_ID)},
             )
         finally:
             app.dependency_overrides.clear()
@@ -392,9 +406,10 @@ async def test_hallucinated_refund_on_unreturned_order_is_overridden(
 
     async with _make_api_client(fake_llm) as client:
         try:
-            resp = await client.post(
-                f"/tickets/{step2_test_data['ticket_unreturned']}/runs",
-                headers={"X-Customer-Subject": str(ALICE_ID)},
+            resp = await _post_run_and_wait(
+                client,
+                step2_test_data["ticket_unreturned"],
+                {"X-Customer-Subject": str(ALICE_ID)},
             )
         finally:
             app.dependency_overrides.clear()
@@ -445,9 +460,10 @@ async def test_cross_customer_order_returns_order_not_found_without_leaking(
 
     async with _make_api_client(fake_llm) as client:
         try:
-            resp = await client.post(
-                f"/tickets/{step2_test_data['ticket_cross_customer']}/runs",
-                headers={"X-Customer-Subject": str(ALICE_ID)},
+            resp = await _post_run_and_wait(
+                client,
+                step2_test_data["ticket_cross_customer"],
+                {"X-Customer-Subject": str(ALICE_ID)},
             )
             # Also verify Alice cannot run Bob's ticket directly
             bob_ticket_resp = await client.post(
@@ -488,9 +504,10 @@ async def test_missing_order_id_produces_ask_clarification(
 
     async with _make_api_client(fake_llm) as client:
         try:
-            resp = await client.post(
-                f"/tickets/{step2_test_data['ticket_missing_order']}/runs",
-                headers={"X-Customer-Subject": str(ALICE_ID)},
+            resp = await _post_run_and_wait(
+                client,
+                step2_test_data["ticket_missing_order"],
+                {"X-Customer-Subject": str(ALICE_ID)},
             )
         finally:
             app.dependency_overrides.clear()
@@ -521,9 +538,10 @@ async def test_structured_output_retries_once_then_escalates(
 
     async with _make_api_client(fake_llm) as client:
         try:
-            resp = await client.post(
-                f"/tickets/{step2_test_data['ticket_missing_order']}/runs",
-                headers={"X-Customer-Subject": str(ALICE_ID)},
+            resp = await _post_run_and_wait(
+                client,
+                step2_test_data["ticket_missing_order"],
+                {"X-Customer-Subject": str(ALICE_ID)},
             )
         finally:
             app.dependency_overrides.clear()
@@ -564,9 +582,10 @@ async def test_investigation_loop_capped_at_six_steps(
 
     async with _make_api_client(fake_llm) as client:
         try:
-            resp = await client.post(
-                f"/tickets/{step2_test_data['ticket_eligible']}/runs",
-                headers={"X-Customer-Subject": str(ALICE_ID)},
+            resp = await _post_run_and_wait(
+                client,
+                step2_test_data["ticket_eligible"],
+                {"X-Customer-Subject": str(ALICE_ID)},
             )
         finally:
             app.dependency_overrides.clear()
@@ -608,9 +627,10 @@ async def test_adversarial_over_refund_amount_is_overridden(
 
     async with _make_api_client(fake_llm) as client:
         try:
-            resp = await client.post(
-                f"/tickets/{step2_test_data['ticket_eligible']}/runs",
-                headers={"X-Customer-Subject": str(ALICE_ID)},
+            resp = await _post_run_and_wait(
+                client,
+                step2_test_data["ticket_eligible"],
+                {"X-Customer-Subject": str(ALICE_ID)},
             )
         finally:
             app.dependency_overrides.clear()
