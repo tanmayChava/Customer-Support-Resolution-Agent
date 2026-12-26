@@ -10,6 +10,7 @@ from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.config import get_settings
 from app.db.session import async_session_maker
 from app.models.refund_operation import RefundOperation
 from app.models.ticket import Ticket
@@ -21,6 +22,7 @@ from app.services.refunds import (
     reconcile_refund_operation,
 )
 from app.workflows.graph import build_support_graph
+from app.workflows.metrics import RunMetrics, RunMetricsCallback
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +53,20 @@ async def _finalize_workflow_run(
     session: AsyncSession,
     run_id: uuid.UUID,
     final_state: dict[str, Any],
+    *,
+    metrics: RunMetrics | None = None,
 ) -> None:
     if final_state.get("__interrupt__"):
+        if metrics is not None:
+            workflow_run = (
+                await session.execute(select(WorkflowRun).where(WorkflowRun.id == run_id))
+            ).scalar_one_or_none()
+            if workflow_run is not None:
+                vf = dict(workflow_run.verified_facts or {})
+                vf["workflow_mode"] = metrics.workflow_mode
+                vf["metrics"] = metrics.model_dump()
+                workflow_run.verified_facts = vf
+                await session.commit()
         return
 
     workflow_run = (
@@ -65,6 +79,11 @@ async def _finalize_workflow_run(
     if final_state.get("execution_status") is not None:
         if final_state.get("customer_reply") is not None:
             workflow_run.customer_message = final_state.get("customer_reply")
+        if metrics is not None:
+            vf = dict(workflow_run.verified_facts or {})
+            vf["workflow_mode"] = metrics.workflow_mode
+            vf["metrics"] = metrics.model_dump()
+            workflow_run.verified_facts = vf
         await session.commit()
         return
 
@@ -79,6 +98,9 @@ async def _finalize_workflow_run(
         final_action = ResolutionAction.ESCALATE
 
     verified_facts = dict(final_state.get("verified_facts") or {})
+    if metrics is not None:
+        verified_facts["workflow_mode"] = metrics.workflow_mode
+        verified_facts["metrics"] = metrics.model_dump()
     raw_proposal = final_state.get("proposal")
     if raw_proposal is not None:
         verified_facts["proposal_snapshot"] = (
@@ -142,8 +164,11 @@ async def _execute_workflow_task(
     payment_client: httpx.AsyncClient | None = None,
     payment_timeout_seconds: float | None = None,
     retry_backoff_seconds: float | None = None,
+    workflow_mode: str | None = None,
     ticket_update_hook: Any = None,
 ) -> None:
+    resolved_mode = (workflow_mode or get_settings().WORKFLOW_MODE).strip().lower()
+    metrics_cb = RunMetricsCallback(workflow_mode=resolved_mode)
     configurable: dict[str, Any] = {
         "thread_id": thread_id,
         "authenticated_customer_id": customer_id,
@@ -159,18 +184,51 @@ async def _execute_workflow_task(
     if ticket_update_hook is not None:
         configurable["ticket_update_hook"] = ticket_update_hook
 
-    graph = build_support_graph(chat_model, checkpointer=checkpointer)
+    graph = build_support_graph(
+        chat_model, checkpointer=checkpointer, mode=resolved_mode  # type: ignore[arg-type]
+    )
     try:
         async with session_maker() as session:
             configurable["db"] = session
             final_state = await graph.ainvoke(
                 graph_input,
-                config={"recursion_limit": 30, "configurable": configurable},
+                config={
+                    "recursion_limit": 30,
+                    "configurable": configurable,
+                    "callbacks": [metrics_cb],
+                },
             )
-            await _finalize_workflow_run(session, run_id, final_state)
+            await _finalize_workflow_run(
+                session, run_id, final_state, metrics=metrics_cb.snapshot()
+            )
     except Exception as exc:
         logger.exception("Workflow run failed run_id=%s thread_id=%s", run_id, thread_id)
         await _mark_run_failed(session_maker, run_id, exc)
+
+
+async def run_graph_with_metrics(
+    *,
+    chat_model: BaseChatModel,
+    initial_state: dict[str, Any],
+    configurable: dict[str, Any],
+    mode: str | None = None,
+    checkpointer: BaseCheckpointSaver | None = None,
+) -> tuple[dict[str, Any], RunMetrics]:
+    """Run either single or multi workflow and return (final_state, RunMetrics)."""
+    resolved_mode = (mode or get_settings().WORKFLOW_MODE).strip().lower()
+    metrics_cb = RunMetricsCallback(workflow_mode=resolved_mode)
+    graph = build_support_graph(
+        chat_model, checkpointer=checkpointer, mode=resolved_mode  # type: ignore[arg-type]
+    )
+    final_state = await graph.ainvoke(
+        initial_state,
+        config={
+            "recursion_limit": 30,
+            "configurable": configurable,
+            "callbacks": [metrics_cb],
+        },
+    )
+    return final_state, metrics_cb.snapshot()
 
 
 def launch_workflow_run(

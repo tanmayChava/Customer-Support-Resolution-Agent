@@ -2,11 +2,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.approvals import router as approvals_router
+from app.api.demo import router as demo_router
 from app.api.routes import router as api_router
 from app.api.runs import router as runs_router
 from app.config import get_settings
@@ -42,6 +44,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 _EXCEPTION_STATUS_MAP: dict[type[ServiceError], int] = {
     NotFoundError: status.HTTP_404_NOT_FOUND,
     ForbiddenError: status.HTTP_403_FORBIDDEN,
@@ -63,6 +73,7 @@ async def service_error_handler(_: Request, exc: ServiceError) -> JSONResponse:
 app.include_router(api_router)
 app.include_router(runs_router)
 app.include_router(approvals_router)
+app.include_router(demo_router)
 
 
 @app.get("/health")

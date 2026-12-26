@@ -3,10 +3,12 @@ from collections.abc import AsyncGenerator
 
 import httpx
 from fastapi import APIRouter, Depends, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_authenticated_customer_id
 from app.db.session import get_db
+from app.models.order import Order
 from app.services import (
     check_refund_eligibility,
     create_ticket,
@@ -49,6 +51,22 @@ async def create_ticket_route(
         description=payload.description,
     )
     return TicketResponse.model_validate(ticket)
+
+
+@router.get("/orders", response_model=list[OrderResponse])
+async def list_orders_route(
+    customer_id: uuid.UUID = Depends(get_authenticated_customer_id),
+    db: AsyncSession = Depends(get_db),
+) -> list[OrderResponse]:
+    """List orders owned by the authenticated customer."""
+    orders = (
+        await db.execute(
+            select(Order)
+            .where(Order.customer_id == customer_id)
+            .order_by(Order.order_number.asc())
+        )
+    ).scalars().all()
+    return [OrderResponse.model_validate(o) for o in orders]
 
 
 @router.get("/orders/{order_id}", response_model=OrderResponse)

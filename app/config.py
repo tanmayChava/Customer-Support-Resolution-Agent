@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -46,6 +47,7 @@ class Settings(BaseSettings):
 
     APP_NAME: str = "Customer Support Resolution Agent"
     DEBUG: bool = False
+    WORKFLOW_MODE: Literal["single", "multi"] = "single"
     MOCK_SERVICES_URL: str = "http://127.0.0.1:8001"
     GROQ_API_KEY: str | None = None
     GROQ_MODEL: str = "openai/gpt-oss-120b"

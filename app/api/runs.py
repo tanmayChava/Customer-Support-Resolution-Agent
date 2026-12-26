@@ -178,6 +178,8 @@ async def get_run(
 
     approval = None
     refund_op_id: uuid.UUID | None = None
+    refund_op_status: str | None = None
+    provider_ref: str | None = None
     proposal_model: ResolutionProposal | None = None
     policy_citations: list[str] = []
 
@@ -190,13 +192,17 @@ async def get_run(
             )
         ).scalars().first()
 
-        refund_op_id = (
+        refund_op = (
             await db.execute(
-                select(RefundOperation.id)
+                select(RefundOperation)
                 .where(RefundOperation.proposal_id == action_proposal.id)
                 .order_by(RefundOperation.created_at.desc())
             )
         ).scalars().first()
+        if refund_op is not None:
+            refund_op_id = refund_op.id
+            refund_op_status = refund_op.status
+            provider_ref = refund_op.provider_refund_id
 
         payload = action_proposal.payload or {}
         policy_citations = list(payload.get("policy_citations") or [])
@@ -247,6 +253,8 @@ async def get_run(
         verified_facts=verified_facts,
         policy_citations=policy_citations,
         refund_operation_id=refund_op_id,
+        refund_operation_status=refund_op_status,
+        provider_reference=provider_ref,
     )
 
 

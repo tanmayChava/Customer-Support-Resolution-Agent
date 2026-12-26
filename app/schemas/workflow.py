@@ -60,6 +60,8 @@ class RunResponse(BaseModel):
     verified_facts: dict[str, Any] = Field(default_factory=dict)
     policy_citations: list[str] = Field(default_factory=list)
     refund_operation_id: uuid.UUID | None = None
+    refund_operation_status: str | None = None
+    provider_reference: str | None = None
 
 
 class ApprovalQueueItem(BaseModel):

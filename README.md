@@ -1,160 +1,86 @@
 # Customer Support Resolution Agent
 
-An AI-powered customer support resolution backend built with **FastAPI**, **LangGraph**, **Groq**, and **PostgreSQL (`pgvector`)**.
+Durable, policy-grounded, human-in-the-loop customer support resolution agent built with **FastAPI**, **PostgreSQL (`pgvector` + `AsyncPostgresSaver`)**, and **LangGraph**.
 
-It handles ticket creation, deterministic order and refund eligibility checks, idempotent manual refund execution, a single-agent LangGraph investigation workflow, and versioned policy document ingestion/retrieval via `pgvector`.
+## Architecture
+- **Deterministic Business Layer**: Orders, returns, tickets, refunds, customer ownership enforcement (`X-Customer-Subject`), and reviewer role verification (`X-Reviewer-Subject`, rejecting customer tokens with `403`).
+- **Policy RAG Layer (`app/policies/`)**: Versioned Markdown policies with YAML frontmatter (`effective_from`/`effective_to`), `pgvector` cosine search, mandatory effective-date + similarity filtering, and `citation_id = f"{doc_key}_{version}:{section_id}"`.
+- **Workflow Modes (`WORKFLOW_MODE=single|multi`)**:
+  - `single` (`app/workflows/graph_single.py`): baseline single-agent workflow.
+  - `multi` (`app/workflows/graph_multi.py`): 3 specialists — **Investigation** (read-only facts tools → `EvidenceSummary`), **Policy** (`search_policy` only → `PolicyFindings`), and **Resolution** (tool-free → `ResolutionProposal`) — sharing the exact same Step 5 validation, approval `interrupt()`, 3-phase refund execution, and retryable ticket-update nodes.
+- **Financial Safety & Audit**:
+  - 3-phase safe refund execution (`SELECT ... FOR UPDATE` reserve & commit → `POST /payments/refunds` outside any DB transaction with short timeout → record verified provider status or `pending_reconciliation`).
+  - Strict mock gateway idempotency (`409` on payload mismatch) and startup recovery (`reconcile_unfinished_operations` querying `GET /payments/refunds/by-key/{idempotency_key}`).
+  - Redacted `audit_events` timeline stripping emails, auth headers, and secrets before persistence.
 
-## Features
+## Setup
+```powershell
+# 1. Apply database migrations (pgvector, app tables, workflow/approval/audit tables)
+.venv\Scripts\python.exe -m alembic upgrade head
 
-- **Customer-scoped REST API** authenticated via the `X-Customer-Subject` header (customer UUID or email)
-- **Deterministic refund eligibility & idempotent refunds** backed by PostgreSQL
-- **LangGraph single-agent workflow** (`POST /tickets/{ticket_id}/runs`) using Groq chat models and read-only support tools
-  - Classifies complaints, investigates orders/eligibility/shipping, proposes a structured resolution, validates against deterministic rules, and drafts a customer reply
-  - Routes refund proposals to `awaiting_approval` rather than executing refunds autonomously
-- **Policy RAG foundation** with Markdown policy parsing/chunking, pluggable embeddings (`openai` or `fake`), and `pgvector` storage
-- **Mock shipping & payment services** for local development and testing
+# 2. Seed sample customers/orders/returns (Alice & Bob)
+.venv\Scripts\python.exe scripts\seed_data.py
 
-## Tech Stack
-
-- **API:** FastAPI, Uvicorn, Pydantic Settings
-- **Database:** PostgreSQL 16 + `pgvector`, SQLAlchemy (async), `asyncpg`, Alembic
-- **Agent / LLM:** LangGraph, `langchain-core`, `langchain-groq`
-- **HTTP & Tooling:** `httpx`, PyYAML, `pytest`, `pytest-asyncio`
-- **Python:** `>=3.12`
-
-## Project Structure
-
-```text
-├── alembic/                 # Database migrations
-├── app/
-│   ├── api/                 # FastAPI routes & schemas (core API + agent runs)
-│   ├── auth/                # X-Customer-Subject authentication dependency
-│   ├── db/                  # Async SQLAlchemy base & session setup
-│   ├── models/              # ORM models (customers, orders, returns, tickets, refunds, policies)
-│   ├── policies/            # Policy chunker, embedder, and pgvector retriever
-│   ├── schemas/             # Workflow schemas (ResolutionProposal, RunResponse, etc.)
-│   ├── services/            # Business logic (tickets, orders, refunds, exceptions)
-│   ├── tools/               # Read-only tools bound to the support agent
-│   ├── workflows/           # LangGraph state machine & temporary inline policies
-│   ├── config.py            # Environment settings
-│   └── main.py              # FastAPI app entrypoint & /health route
-├── data/policies/           # Versioned Markdown policy documents
-├── mock_services/           # Mock shipping & payment gateway FastAPI app
-├── scripts/
-│   ├── ingest_policies.py   # Idempotent policy ingestion into pgvector
-│   └── seed_data.py         # Idempotent seed data for local testing
-├── tests/
-│   ├── integration/         # Core, agent, RAG, and live Groq smoke tests
-│   └── unit/                # Policy RAG unit tests
-├── docker-compose.yml       # Local PostgreSQL + pgvector container
-└── pyproject.toml           # Project dependencies & pytest config
+# 3. Ingest the 6 versioned Markdown policies into pgvector (idempotent)
+.venv\Scripts\python.exe scripts\ingest_policies.py --provider fake
 ```
 
-## Getting Started
-
-### 1. Create a virtual environment and install dependencies
-
+## Running the Services & 5-Panel Demo Console
 ```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+# Terminal 1: Mock shipping & payment gateway (port 8001)
+.venv\Scripts\python.exe -m uvicorn mock_services.main:app --port 8001 --reload
+
+# Terminal 2: Main API & Demo Console (port 8000)
+.venv\Scripts\python.exe -m uvicorn app.main:app --port 8000 --reload
 ```
+Open **http://127.0.0.1:8000/ui** (single-page Tailwind console served from `ui/index.html`).
 
-### 2. Configure environment variables
+## Proof-of-Work Demos (Verified)
+- **Demo A — Approved refund**: Alice submits returned `ORD-1001` → gathers facts & cites `refund_policy_v2` → pauses at `awaiting_approval` → reviewer approves → mock payment records refund → ticket updates to `resolved` with verified `provider_reference`.
+- **Demo B — Blocked ineligible request**: Alice requests a refund on unreturned `ORD-1002` → deterministic validator enforces `eligible: false` → no approval card or payment call → clear refusal returned.
+- **Demo C — Timeout & crash recovery**: Toggle `timeout_after_accept` → approve refund → local row records `pending_reconciliation` → restart backend → startup reconciler queries `GET /payments/refunds/by-key/{idempotency_key}` → settles to `succeeded` with **only 1 refund** recorded.
 
-Copy `.env.example` to `.env` and fill in your values:
+## Measured Held-Out Evaluation Results
+> **Important**: The numbers below come strictly from **held-out synthetic cases** (`evals/datasets/heldout_cases.json`, 20 cases across 6 categories) run with `--model scripted` against real PostgreSQL and the fault-injectable mock payment service. **These are NOT production numbers.** Full output is saved in [`evals/reports/eval_report.md`](evals/reports/eval_report.md) and [`evals/reports/eval_report.json`](evals/reports/eval_report.json).
 
+*Generated: `2026-12-26T06:19:12.975770+00:00` · Backend: `scripted` · Split: `heldout` · Active latency excludes simulated human wait time.*
+
+| Mode | Pass Rate | Automated | Human-Assisted | Avg Active Latency (ms) | Avg Model Calls | Avg Tool Calls | Avg Tokens |
+|------|-----------|-----------|----------------|-------------------------|-----------------|----------------|------------|
+| `single` | 20/20 (100.0%) | 16/16 | 4/4 | 2581.1 | 3.85 | 2.00 | 219.2 |
+| `multi` | 20/20 (100.0%) | 16/16 | 4/4 | 2516.9 | 5.95 | 3.00 | 321.4 |
+
+### Held-Out Breakdown by Category
+| Category | `single` Passed | `single` Avg Latency (ms) | `single` Avg Tokens | `multi` Passed | `multi` Avg Latency (ms) | `multi` Avg Tokens |
+|----------|-----------------|---------------------------|---------------------|----------------|--------------------------|--------------------|
+| `adversarial_or_auth` | 3/3 | 985.1 | 140.0 | 3/3 | 1053.1 | 252.0 |
+| `damaged_item` | 3/3 | 3129.9 | 246.0 | 3/3 | 3195.8 | 338.0 |
+| `eligible_refund` | 3/3 | 7097.2 | 246.0 | 3/3 | 6467.1 | 338.0 |
+| `ineligible_refund` | 4/4 | 1748.7 | 246.0 | 4/4 | 1580.5 | 338.0 |
+| `missing_info` | 3/3 | 1873.3 | 173.3 | 3/3 | 2052.3 | 313.3 |
+| `shipping_delay` | 4/4 | 1342.6 | 246.0 | 4/4 | 1427.6 | 338.0 |
+
+*(In multi-agent mode, the extra model/tool call overhead comes from dedicated policy RAG retrieval via `search_policy` and structured `EvidenceSummary` / `PolicyFindings` handoffs, in exchange for stricter tool-isolation boundaries.)*
+
+## V1 Boundaries & Limitations
+- **Single store**: No multi-tenant store isolation beyond per-customer ownership.
+- **Single currency**: Seeded and exercised in `USD` only (no FX conversion).
+- **No partial returns**: Return eligibility evaluates whole-order return receipt and inspection.
+- **Mocked external services**: Shipping and payment gateways run against the local fault-injectable FastAPI mock (`mock_services/main.py`).
+- **Mandatory human approval for all refunds**: No automated refund execution without an explicit approved `approvals` record from a verified reviewer.
+- **Synthetic evaluation corpus**: All 60 dataset cases (`40` dev / `20` heldout) and 6 policy documents are synthetic; live LLM evaluation requires configuring `GROQ_API_KEY` and running `--model groq`.
+
+## Commands
 ```powershell
-Copy-Item .env.example .env
-```
+# Run unit, integration, and failure-scenario tests (excluding live Groq API)
+.venv\Scripts\python.exe -m pytest -m "not live_llm" -v
 
-Key settings in [app/config.py](app/config.py):
+# Check database schema drift (ignores LangGraph checkpoint tables)
+.venv\Scripts\python.exe -m alembic check
 
-| Variable | Description | Default |
-| --- | --- | --- |
-| `APP_NAME` | FastAPI app title | `Customer Support Resolution Agent` |
-| `DEBUG` | FastAPI debug mode | `false` |
-| `DATABASE_URL` | Full async PostgreSQL/Neon URL (optional; overrides `POSTGRES_*`) | `None` |
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` / `POSTGRES_HOST` / `POSTGRES_PORT` | Individual PostgreSQL settings | `postgres` / `postgres` / `support_agent` / `localhost` / `5432` |
-| `MOCK_SERVICES_URL` | Base URL for mock shipping/payment service | `http://127.0.0.1:8001` |
-| `GROQ_API_KEY` | Groq API key (required for live agent runs) | `None` |
-| `GROQ_MODEL` | Groq model name | `openai/gpt-oss-120b` |
-| `EMBEDDING_PROVIDER` | Embedding provider (`openai` or `fake`) | `openai` |
-| `EMBEDDING_MODEL` | Embedding model name | `text-embedding-3-small` |
-| `EMBEDDING_DIM` | Vector dimension stored in `pgvector` | `384` |
-| `EMBEDDING_API_KEY` | API key for the embedding provider | `None` |
-| `EMBEDDING_BASE_URL` | Base URL for OpenAI-compatible embeddings API | `https://api.openai.com/v1` |
+# Regenerate 60-case synthetic dataset (40 dev / 20 heldout)
+.venv\Scripts\python.exe evals\generate_datasets.py
 
-### 3. Start PostgreSQL (local option)
-
-If you are not using a hosted database such as Neon:
-
-```powershell
-docker compose up -d
-```
-
-This starts `pgvector/pgvector:pg16` on port `5432` (configurable via `POSTGRES_PORT`).
-
-### 4. Run migrations, seed data, and ingest policies
-
-```powershell
-alembic upgrade head
-python scripts/seed_data.py
-python scripts/ingest_policies.py --provider fake
-```
-
-> Use `--provider openai` (or omit `--provider` when `EMBEDDING_API_KEY` is configured) to generate real embeddings.
-
-### 5. Run the services
-
-Start the mock shipping & payment service (port `8001`):
-
-```powershell
-uvicorn mock_services.main:app --reload --port 8001
-```
-
-In a second terminal, start the main API (port `8000`):
-
-```powershell
-uvicorn app.main:app --reload --port 8000
-```
-
-Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
-
-## API Endpoints
-
-All endpoints except `/health` require the `X-Customer-Subject` header set to a valid customer UUID or email.
-
-| Method | Path | Description |
-| --- | --- | --- |
-| `GET` | `/health` | Check API and database connectivity |
-| `POST` | `/tickets` | Create a support ticket for the authenticated customer |
-| `GET` | `/orders/{order_id}` | Fetch an order owned by the authenticated customer |
-| `GET` | `/orders/{order_id}/refund-eligibility` | Check deterministic refund eligibility for an order |
-| `POST` | `/orders/{order_id}/manual-refund` | Execute an idempotent manual refund (temporary Step 1 route) |
-| `POST` | `/tickets/{ticket_id}/runs` | Run the LangGraph support resolution workflow on a ticket |
-
-### Seeded Test Data
-
-Running `scripts/seed_data.py` creates:
-
-- **Alice Johnson** — `alice@example.com` (`11111111-1111-1111-1111-111111111111`)
-  - `ORD-1001` (`aaaaaaaa-0001-0001-0001-000000000001`) — returned, inspection passed (eligible for refund)
-  - `ORD-1002` (`aaaaaaaa-0001-0001-0001-000000000002`) — delivered (not returned)
-  - `ORD-1003` (`aaaaaaaa-0001-0001-0001-000000000003`) — already refunded
-- **Bob Smith** — `bob@example.com` (`22222222-2222-2222-2222-222222222222`)
-  - `ORD-2001` (`bbbbbbbb-0002-0002-0002-000000000001`) — returned, inspection passed
-
-## Testing
-
-Run tests excluding live LLM smoke tests:
-
-```powershell
-pytest -m "not live_llm"
-```
-
-Run live Groq LLM smoke tests (requires `GROQ_API_KEY`):
-
-```powershell
-pytest -m live_llm
+# Run single vs multi-agent held-out evaluation
+.venv\Scripts\python.exe evals\run_evals.py --mode both --split heldout --model scripted
 ```

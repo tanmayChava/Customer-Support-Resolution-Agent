@@ -23,6 +23,8 @@ class SupportWorkflowState(TypedDict):
     investigation_steps: int
     verified_facts: dict[str, Any]
     policy_citations: list[str]
+    evidence_summary: Any | None
+    policy_findings: Any | None
     proposal: ResolutionProposal | None
     validation_outcome: ValidationOutcome | None
     final_action: ResolutionAction | None
@@ -37,4 +39,6 @@ class SupportWorkflowState(TypedDict):
     pending_ticket_status: str | None
     pending_run_status: str | None
     pending_final_action: str | None
+    workflow_mode: str | None
+    metrics: dict[str, Any]
     customer_reply: str | None
