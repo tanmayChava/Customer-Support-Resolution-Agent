@@ -1,5 +1,5 @@
 # Customer Support Resolution Agent
- 
+  
 Durable, policy-grounded, human-in-the-loop customer support resolution agent built with **FastAPI**, **PostgreSQL (`pgvector` + `AsyncPostgresSaver`)**, and **LangGraph**.
 
 ## Architecture
